@@ -6,7 +6,7 @@ Neo4j graph database running [DozerDB](https://dozerdb.org/) (Neo4j Community Ed
 
 | Service          | Description                                                   |
 | ---------------- | ------------------------------------------------------------- |
-| **neo4j**        | DozerDB 5.26.27.0 graph database with APOC, GDS and hot backup plugins |
+| **neo4j**        | DozerDB 5.26.33-1.2.1 graph database with APOC, GDS and hot backup plugins |
 | **certs-dumper** | Extracts Let's Encrypt certificates from Traefik for Bolt TLS |
 | **neo4j-backup** | Automated daily backup with retention and S3 upload           |
 
@@ -14,9 +14,9 @@ Neo4j graph database running [DozerDB](https://dozerdb.org/) (Neo4j Community Ed
 
 APOC is installed at boot by the Neo4j entrypoint (`NEO4J_PLUGINS=["apoc"]`).
 
-OpenGDS is **baked into the image** — [`neo4j-image/Dockerfile`](neo4j-image/Dockerfile) copies `open-gds-2.13.11.jar` into `/plugins`, so the `neo4j` service is built rather than pulled.
+OpenGDS is **baked into the image** — [`neo4j-image/Dockerfile`](neo4j-image/Dockerfile) copies `open-gds-2.13.15.jar` into `/plugins`, so the `neo4j` service is built rather than pulled.
 
-The **hot backup plugin** (`neo4j-hot-backup-5.26.27.0.jar`) is baked in the same way. See [Hot Backup Plugin](#hot-backup-plugin).
+The **hot backup plugin** (`neo4j-hot-backup-5.26.33.jar`) is baked in the same way. See [Hot Backup Plugin](#hot-backup-plugin).
 
 It cannot be a bind mount. Coolify deploys this repository as a Docker Compose resource, which copies only the transformed compose file and `.env` to the destination host — never the repository. It then pre-creates any missing bind-mount directory, empty. A jar committed in this repo and mounted at `/plugins` therefore never reaches production, and every `gds.*` call fails with `Unknown function 'gds.version'`.
 
@@ -121,9 +121,9 @@ Load the file into a throwaway container and count something you know:
 
 ```bash
 mkdir -p /tmp/hb && cp data-backup/neo4j-<timestamp>.dump /tmp/hb/neo4j.dump
-docker run --rm -v /tmp/hb-data:/data -v /tmp/hb:/backups graphstack/dozerdb:5.26.27.0 \
+docker run --rm -v /tmp/hb-data:/data -v /tmp/hb:/backups graphstack/dozerdb:5.26.33-1.2.1 \
   neo4j-admin database load neo4j --from-path=/backups --overwrite-destination=true
-docker run -d --name hb-check -e NEO4J_AUTH=neo4j/check1234 -v /tmp/hb-data:/data graphstack/dozerdb:5.26.27.0
+docker run -d --name hb-check -e NEO4J_AUTH=neo4j/check1234 -v /tmp/hb-data:/data graphstack/dozerdb:5.26.33-1.2.1
 # wait for it to come up, then:
 docker exec hb-check cypher-shell -u neo4j -p check1234 "MATCH (n) RETURN count(n)"
 docker rm -f hb-check
@@ -133,7 +133,7 @@ docker rm -f hb-check
 
 ### Troubleshooting the plugin
 
-- **`There is no procedure with the name backup.all`**: the jar did not load. `docker compose exec neo4j ls /plugins` must list `neo4j-hot-backup-5.26.27.0.jar`. If it is missing, the service was pulled instead of built; rebuild it.
+- **`There is no procedure with the name backup.all`**: the jar did not load. `docker compose exec neo4j ls /plugins` must list `neo4j-hot-backup-5.26.33.jar`. If it is missing, the service was pulled instead of built; rebuild it.
 - **`backup.all is unavailable because it is sandboxed`**: `backup.*` is missing from `NEO4J_dbms_security_procedures_unrestricted`.
 - **`server.backup.directory is not a writable directory`**: the `./data-backup` mount is missing or not writable by the `neo4j` user inside the container (uid 7474). On the host, `chmod 777 data-backup` is the blunt fix.
 - **`status = failed: ... already exists`**: two backups of the same database in the same second. Run the job once, not in a loop.
@@ -453,11 +453,11 @@ docker compose exec neo4j ls -la /plugins
 docker compose exec neo4j cypher-shell -u neo4j -p <password> "RETURN gds.version();"
 ```
 
-`/plugins` should hold `apoc.jar`, `open-gds-2.13.11.jar` and `neo4j-hot-backup-5.26.27.0.jar`. If the jar is missing, the `neo4j` service was pulled instead of built — rebuild it (`docker compose build neo4j`, or a full redeploy in Coolify).
+`/plugins` should hold `apoc.jar`, `open-gds-2.13.15.jar` and `neo4j-hot-backup-5.26.33.jar`. If the jar is missing, the `neo4j` service was pulled instead of built — rebuild it (`docker compose build neo4j`, or a full redeploy in Coolify).
 
 ### Wrong neo4j-admin version
 
-`restore.sh` uses `neo4j/neo4j-admin:5.26-community-bullseye` to match DozerDB 5.26.27.0. If you upgrade DozerDB, update `NEO4J_ADMIN_IMAGE` in [backup/lib.sh](backup/lib.sh), and rebuild the hot backup plugin jar for the new version.
+`restore.sh` uses `neo4j/neo4j-admin:5.26-community-bullseye` to match DozerDB 5.26.33-1.2.1. If you upgrade DozerDB, update `NEO4J_ADMIN_IMAGE` in [backup/lib.sh](backup/lib.sh), and rebuild the hot backup plugin jar for the new version.
 
 ### Backup fails for a specific database
 
