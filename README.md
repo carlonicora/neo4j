@@ -32,15 +32,18 @@ DozerDB is Neo4j Community Edition, and Community has no online backup: `neo4j-a
 
 The output is a normal `.dump` file. `neo4j-admin database load` and the existing `restore.sh` read it without any change.
 
+The plugin can also restore one database from such a dump while the server keeps running (`restore.database`, see [Hot restore](#hot-restore)). Only the database being restored goes offline, for the few seconds it takes to swap its files; every other database keeps serving.
+
 ### What it does
 
-The plugin adds these procedures. All need admin rights.
+The plugin adds these procedures. All need admin rights. Run the `backup.*` ones against a user database such as `neo4j`, and `restore.database` against `system`.
 
 | Procedure | What it does |
 | --- | --- |
 | `CALL backup.database('neo4j')` | Backs up one database. Throws if the database does not exist or is not running. |
 | `CALL backup.all()` | Backs up every database, `system` included. Never throws for a single database: each one gets its own row. |
 | `CALL backup.databaseTo('neo4j', 'name.dump')` | Backs up one database to `server.backup.directory/<name>`. If that path is an existing FIFO, the dump is streamed into it (the call waits for a reader). Used by the nightly job. Throws on failure. |
+| `CALL restore.database('neo4j', 'name.dump')` | Replaces one database with `server.backup.directory/<name>` while the server keeps running. Run from `system`. Returns one `ok` row or throws. See [Hot restore](#hot-restore). |
 
 Each row has these columns:
 
@@ -52,6 +55,8 @@ Each row has these columns:
 | `millis` | How long it took |
 | `status` | `ok`, `skipped: not available` (database stopped), or `failed: <reason>` |
 
+For `restore.database`, `path` is the dump that was loaded and `bytes` its size.
+
 Files are named `<database>-<yyyyMMdd-HHmmss>.dump`. A second backup of the same database within the same second fails rather than overwrite; the earlier file is never touched.
 
 ### How it is installed here
@@ -59,7 +64,7 @@ Files are named `<database>-<yyyyMMdd-HHmmss>.dump`. A second backup of the same
 Three things make it work in this deployment:
 
 - [`neo4j-image/Dockerfile`](neo4j-image/Dockerfile) copies the jar into `/plugins`, next to OpenGDS. It is pinned to the server version in the `FROM` line; when DozerDB is upgraded, rebuild the jar from the `neo4j-backup` project against the new version first.
-- [`docker-compose.yml`](docker-compose.yml) lists `backup.*` in `NEO4J_dbms_security_procedures_unrestricted` and `..._allowlist`. The procedures touch kernel internals, so Neo4j refuses to load them sandboxed, exactly like APOC.
+- [`docker-compose.yml`](docker-compose.yml) lists `backup.*` and `restore.*` in `NEO4J_dbms_security_procedures_unrestricted` and `..._allowlist`. The procedures touch kernel internals, so Neo4j refuses to load them sandboxed, exactly like APOC.
 - [`docker-compose.yml`](docker-compose.yml) mounts `./data-backup` at `/var/lib/neo4j/backups`, the plugin's output directory (`server.backup.directory`). That is the same host folder the backup container uses, so dumps appear under `HOST_BACKUP_DIR` on the host.
 
 Plugins load at boot, so the `neo4j` service must be rebuilt and restarted after these changes.
@@ -94,7 +99,33 @@ cp data-backup/neo4j-20261005-091200.dump data-backup/2026-10-05/neo4j.dump
 docker compose exec -it neo4j-backup restore.sh 2026-10-05 neo4j
 ```
 
-Restore still stops Neo4j, loads, and restarts it. The first start after a load runs recovery, which replays the tail of the transaction log that was copied while writes were in flight. That is expected and takes seconds.
+`restore.sh` stops Neo4j, loads, and restarts it. The first start after a load runs recovery, which replays the tail of the transaction log that was copied while writes were in flight. That is expected and takes seconds. To restore without stopping the server, use [Hot restore](#hot-restore).
+
+### Hot restore
+
+`restore.database` replaces one database with a dump while Neo4j keeps running. The dump must be a plain file directly in `data-backup/` on the host (the plugin's `server.backup.directory`), not in a date folder, so copy it there first:
+
+```bash
+cp data-backup/2026-10-05/neo4j.dump data-backup/neo4j-restore.dump
+docker compose exec neo4j cypher-shell -u neo4j -p <password> -d system \
+  "CALL restore.database('neo4j', 'neo4j-restore.dump')"
+rm data-backup/neo4j-restore.dump
+```
+
+For a backup that is only on S3, download it into `data-backup/` first (`aws s3 cp s3://<bucket>/<date>/neo4j.dump data-backup/neo4j-restore.dump`).
+
+It runs in this order, so the current data is never lost:
+
+1. The dump is unpacked into a staging folder next to the live data (`/data/.hot-restore-<database>-<id>`) while the database still serves. A corrupt or truncated dump fails here and the database is never stopped.
+2. The database is stopped, its folders are moved aside and the restored ones moved into place.
+3. The database is started (recovery runs). Once it is online, the old folders and the staging folder are deleted.
+4. If the swap or the start fails, the old folders are moved back and the database is started on them again.
+
+Rules:
+
+- Run it from `system` (`-d system`). It refuses to restore the database it is called from, and it refuses `system` itself; restore `system` with `restore.sh`.
+- The host needs free disk space for a second copy of the database while it runs.
+- One restore per database at a time.
 
 ### Automatic use
 
@@ -135,6 +166,9 @@ docker rm -f hb-check
 
 - **`There is no procedure with the name backup.all`**: the jar did not load. `docker compose exec neo4j ls /plugins` must list `neo4j-hot-backup-5.26.33.jar`. If it is missing, the service was pulled instead of built; rebuild it.
 - **`backup.all is unavailable because it is sandboxed`**: `backup.*` is missing from `NEO4J_dbms_security_procedures_unrestricted`.
+- **`There is no procedure with the name restore.database`**: `restore.*` is missing from `NEO4J_dbms_security_procedures_allowlist`, or the jar is an older build without restore. Check both, then rebuild and restart.
+- **`restore.database must be invoked from another database than its target`**: you ran it against the database you are restoring. Add `-d system`.
+- **`archive is not a regular file in server.backup.directory`**: the file name is wrong or the dump is in a subfolder. Copy it directly into `data-backup/`.
 - **`server.backup.directory is not a writable directory`**: the `./data-backup` mount is missing or not writable by the `neo4j` user inside the container (uid 7474). On the host, `chmod 777 data-backup` is the blunt fix.
 - **`status = failed: ... already exists`**: two backups of the same database in the same second. Run the job once, not in a loop.
 
@@ -420,6 +454,8 @@ docker compose exec -it neo4j-backup restore.sh 2026-03-01 neo4j
 ```
 
 If the backup is not found locally, it will be automatically downloaded from S3 (if configured). The script will ask for confirmation before overwriting any data.
+
+To restore a single user database without stopping Neo4j, use [Hot restore](#hot-restore) instead.
 
 ## Troubleshooting
 
